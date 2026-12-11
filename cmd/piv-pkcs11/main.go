@@ -1,5 +1,5 @@
 // Command piv-pkcs11 builds a loadable PKCS#11 v3.2 C shared library
-// exposing PIV smartcards and YubiKeys over PC/SC.
+// exposing NIST SP 800-73-5 PIV smartcards over PC/SC.
 //
 // Build as a C shared library:
 //

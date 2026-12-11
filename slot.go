@@ -2,14 +2,15 @@ package pivpkcs11
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 
 	"github.com/smartcard-go/iso7816"
 	"github.com/smartcard-go/pcsc"
-	stdpiv "github.com/smartcard-go/piv"
+	"github.com/smartcard-go/piv"
 	"github.com/smartcard-go/pkcs11"
-	ykpiv "github.com/smartcard-go/yubikey/piv"
 )
 
 // Slot implements [pkcs11.Slot] backed by a single PC/SC smartcard reader.
@@ -24,9 +25,8 @@ type Slot struct {
 	present  bool
 	conn     *pcsc.Conn
 	tok      *Token
-	yubikey  bool
-	ykVer    ykpiv.Version
-	ykSerial uint32
+	app      piv.Application
+	cardUUID string
 }
 
 // ID implements [pkcs11.Slot].
@@ -39,28 +39,23 @@ func (s *Slot) Reader() pcsc.Reader { return s.reader }
 func (s *Slot) Info() pkcs11.SlotInfo {
 	s.mu.Lock()
 	present := s.present
-	isYK := s.yubikey
-	ver := s.ykVer
+	app := s.app
 	s.mu.Unlock()
 
 	flags := pkcs11.SlotRemovableDevice | pkcs11.SlotHardwareSlot
 	if present {
 		flags |= pkcs11.SlotTokenPresent
 	}
-	mfg := "smartcard-go"
-	if isYK {
-		mfg = "Yubico"
-	}
 	return pkcs11.SlotInfo{
 		Description:     string(s.reader),
-		ManufacturerID:  mfg,
+		ManufacturerID:  "PIV",
 		Flags:           flags,
-		HardwareVersion: pkcs11.Version{Major: ver.Major, Minor: ver.Minor},
-		FirmwareVersion: pkcs11.Version{Major: ver.Major, Minor: ver.Minor},
+		HardwareVersion: pkcs11.Version{Major: app.Version.Major, Minor: app.Version.Minor},
+		FirmwareVersion: pkcs11.Version{Major: app.Version.Major, Minor: app.Version.Minor},
 	}
 }
 
-// Token implements [pkcs11.Slot].
+// Token implements [pkcs11.Token].
 func (s *Slot) Token() (pkcs11.Token, error) {
 	if !s.refreshPresent() {
 		return nil, pkcs11.ErrTokenNotPresent
@@ -177,6 +172,13 @@ func (s *Slot) ensureConn(ctx context.Context) (*pcsc.Conn, error) {
 	return s.conn, nil
 }
 
+func (s *Slot) channelOpts() []piv.ChannelOption {
+	if s.provider == nil {
+		return nil
+	}
+	return s.provider.cfg.channelOpts
+}
+
 func (s *Slot) probeCard(ctx context.Context, conn *pcsc.Conn) error {
 	return conn.Transact(ctx, func(tx *pcsc.Tx) error {
 		return s.probeTransmitter(ctx, tx)
@@ -184,60 +186,36 @@ func (s *Slot) probeCard(ctx context.Context, conn *pcsc.Conn) error {
 }
 
 func (s *Slot) probeTransmitter(ctx context.Context, tx iso7816.Transmitter) error {
-	base, err := stdpiv.Select(ctx, tx)
+	card, err := piv.Select(ctx, tx, s.channelOpts()...)
 	if err != nil {
 		return err
 	}
-	var (
-		isYK   bool
-		ver    ykpiv.Version
-		serial uint32
-	)
-	if yk, err := ykpiv.Wrap(base); err == nil {
-		if v, err := yk.Version(ctx); err == nil {
-			isYK = true
-			ver = v
-			if ser, serr := yk.Serial(ctx); serr == nil {
-				serial = ser
-			}
-		}
+	app := card.Application()
+	var cardUUID string
+	if chuid, err := card.CHUID(ctx); err == nil && chuid.CardUUID != [16]byte{} {
+		cardUUID = hex.EncodeToString(chuid.CardUUID[:])
 	}
 
 	s.mu.Lock()
-	s.yubikey = isYK
-	s.ykVer = ver
-	s.ykSerial = serial
+	s.app = app
+	s.cardUUID = cardUUID
 	s.mu.Unlock()
 	return nil
 }
 
-func (s *Slot) withPIV(ctx context.Context, pin []byte, fn func(base *stdpiv.Card, yk *ykpiv.Card) error) error {
+func (s *Slot) withPIV(ctx context.Context, pin []byte, fn func(card *piv.Card) error) error {
 	run := func(tx iso7816.Transmitter) error {
-		s.mu.Lock()
-		isYK := s.yubikey
-		ver := s.ykVer
-		s.mu.Unlock()
-
-		var chOpts []stdpiv.ChannelOption
-		if isYK {
-			chOpts = append(chOpts, stdpiv.WithExtendedLength())
-		}
-		base, err := stdpiv.Select(ctx, tx, chOpts...)
+		card, err := piv.Select(ctx, tx, s.channelOpts()...)
 		if err != nil {
 			return mapPIVError(err)
 		}
-		var yk *ykpiv.Card
-		if isYK {
-			if w, werr := ykpiv.Wrap(base, ykpiv.WithVersion(ver)); werr == nil {
-				yk = w
-			}
-		}
 		if len(pin) > 0 {
-			if err := base.VerifyPIN(ctx, stdpiv.ApplicationPIN, pin); err != nil {
+			ref := primaryPIN(ctx, card)
+			if err := card.VerifyPIN(ctx, ref, pin); err != nil {
 				return mapPIVError(err)
 			}
 		}
-		return fn(base, yk)
+		return fn(card)
 	}
 
 	var err error
@@ -260,52 +238,61 @@ func (s *Slot) withPIV(ctx context.Context, pin []byte, fn func(base *stdpiv.Car
 	return nil
 }
 
+func primaryPIN(ctx context.Context, card *piv.Card) piv.Reference {
+	ref, err := card.PrimaryPIN(ctx)
+	if err != nil {
+		return piv.ApplicationPIN
+	}
+	return ref
+}
+
 func mapPIVError(err error) error {
 	if err == nil {
 		return nil
 	}
-	// Preserve existing PKCS#11 return codes.
-	if _, ok := err.(pkcs11.RV); ok {
+	if _, ok := errors.AsType[pkcs11.RV](err); ok {
 		return err
 	}
-	switch {
-	case err == stdpiv.ErrNotFound:
-		return pkcs11.ErrObjectHandleInvalid
-	case iso7816.ErrVerificationFailed == statusOf(err) || statusOf(err)&0xFFF0 == iso7816.ErrVerificationFailed:
+	if st, ok := piv.VerificationStatusOf(err); ok {
+		if st.Blocked {
+			return pkcs11.ErrPINLocked
+		}
 		return pkcs11.ErrPINIncorrect
-	case statusOf(err) == iso7816.ErrAuthenticationBlocked:
-		return pkcs11.ErrPINLocked
-	case statusOf(err) == iso7816.ErrSecurityNotSatisfied:
-		return pkcs11.ErrUserNotLoggedIn
-	case statusOf(err) == iso7816.ErrIncorrectData, statusOf(err) == iso7816.ErrWrongLength:
-		return pkcs11.ErrArgumentsBad
-	case statusOf(err) == iso7816.ErrFileNotFound:
+	}
+	switch {
+	case errors.Is(err, piv.ErrNotFound),
+		statusOf(err) == iso7816.ErrFileNotFound:
 		return pkcs11.ErrObjectHandleInvalid
-	case err.Error() != "" && isDisconnectErr(err):
+	case errors.Is(err, piv.ErrBlocked),
+		statusOf(err) == iso7816.ErrAuthenticationBlocked:
+		return pkcs11.ErrPINLocked
+	case errors.Is(err, piv.ErrVerificationFailed):
+		return pkcs11.ErrPINIncorrect
+	case errors.Is(err, piv.ErrSecurityNotSatisfied),
+		statusOf(err) == iso7816.ErrSecurityNotSatisfied:
+		return pkcs11.ErrUserNotLoggedIn
+	case errors.Is(err, piv.ErrIncorrectData),
+		statusOf(err) == iso7816.ErrIncorrectData,
+		statusOf(err) == iso7816.ErrWrongLength:
+		return pkcs11.ErrArgumentsBad
+	case isDisconnectErr(err):
 		return pkcs11.ErrDeviceRemoved
 	}
 	return fmt.Errorf("%w: %v", pkcs11.ErrDeviceError, err)
 }
 
 func statusOf(err error) iso7816.Status {
-	var st iso7816.Status
-	type unwrapper interface{ Unwrap() error }
-	for cur := err; cur != nil; {
-		if s, ok := cur.(iso7816.Status); ok {
-			return s
-		}
-		if e, ok := cur.(*iso7816.Error); ok {
-			return e.Status
-		}
-		u, ok := cur.(unwrapper)
-		if !ok {
-			break
-		}
-		cur = u.Unwrap()
+	if s, ok := errors.AsType[iso7816.Status](err); ok {
+		return s
 	}
-	return st
+	if e, ok := errors.AsType[*iso7816.Error](err); ok {
+		return e.Status
+	}
+	return 0
 }
 
 func isDisconnectErr(err error) bool {
-	return err == pcsc.ErrNoSmartcard || err == pcsc.ErrRemovedCard || err == pcsc.ErrNoReadersAvailable
+	return errors.Is(err, pcsc.ErrNoSmartcard) ||
+		errors.Is(err, pcsc.ErrRemovedCard) ||
+		errors.Is(err, pcsc.ErrNoReadersAvailable)
 }

@@ -1,15 +1,13 @@
 package pivpkcs11
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/smartcard-go/pkcs11"
-	ykpiv "github.com/smartcard-go/yubikey/piv"
 )
 
 // Token implements [pkcs11.Token] and [pkcs11.MechanismLister] for a PIV card
-// or YubiKey inserted in a [Slot].
+// inserted in a [Slot].
 type Token struct {
 	slot *Slot
 }
@@ -17,30 +15,25 @@ type Token struct {
 // Info implements [pkcs11.Token].
 func (t *Token) Info() pkcs11.TokenInfo {
 	t.slot.mu.Lock()
-	isYK := t.slot.yubikey
-	ver := t.slot.ykVer
-	serialNum := t.slot.ykSerial
+	app := t.slot.app
+	cardUUID := t.slot.cardUUID
 	t.slot.mu.Unlock()
 
-	label := "PIV Card"
-	mfg := "PIV"
-	model := "SP 800-73-5"
+	label := app.Label
+	if label == "" {
+		label = "PIV Card"
+	}
 	serial := "00000000"
-	if isYK {
-		mfg = "Yubico"
-		model = fmt.Sprintf("YubiKey %s", ver)
-		if serialNum != 0 {
-			label = fmt.Sprintf("YubiKey PIV #%d", serialNum)
-			serial = fmt.Sprintf("%d", serialNum)
-		} else {
-			label = "YubiKey PIV"
-		}
+	if len(cardUUID) >= 16 {
+		serial = cardUUID[:16]
+	} else if cardUUID != "" {
+		serial = cardUUID
 	}
 
 	return pkcs11.TokenInfo{
 		Label:          label,
-		ManufacturerID: mfg,
-		Model:          model,
+		ManufacturerID: "PIV",
+		Model:          "SP 800-73-5",
 		SerialNumber:   serial,
 		Flags: pkcs11.TokenRNG |
 			pkcs11.TokenLoginRequired |
@@ -48,38 +41,28 @@ func (t *Token) Info() pkcs11.TokenInfo {
 			pkcs11.TokenInitialized,
 		MinPINLen:       6,
 		MaxPINLen:       8,
-		HardwareVersion: pkcs11.Version{Major: ver.Major, Minor: ver.Minor},
-		FirmwareVersion: pkcs11.Version{Major: ver.Major, Minor: ver.Minor},
+		HardwareVersion: pkcs11.Version{Major: app.Version.Major, Minor: app.Version.Minor},
+		FirmwareVersion: pkcs11.Version{Major: app.Version.Major, Minor: app.Version.Minor},
 	}
 }
 
-// Mechanisms implements [pkcs11.MechanismLister], advertising hardware-backed
-// mechanisms available on generic PIV cards and YubiKey 5.7+/6.
+// Mechanisms implements [pkcs11.MechanismLister], advertising SP 800-78-5
+// hardware mechanisms (RSA, ECDSA, ECDH) alongside digest mechanisms.
 func (t *Token) Mechanisms() []pkcs11.MechanismInfo {
 	mechs := slices.Clone(pkcs11.DefaultMechanisms())
-
-	t.slot.mu.Lock()
-	isYK := t.slot.yubikey
-	ver := t.slot.ykVer
-	t.slot.mu.Unlock()
-
-	// Ensure YubiKey 6 ML-DSA / ML-KEM hardware flags are accurate for firmware < 6.
-	if !isYK || !ykpiv.FeatureMLDSA.SupportedBy(ver) {
-		mechs = slices.DeleteFunc(mechs, func(m pkcs11.MechanismInfo) bool {
-			return m.Type == pkcs11.MechMLDSA ||
-				m.Type == pkcs11.MechMLDSAKeyPairGen ||
-				m.Type == pkcs11.MechMLKEM ||
-				m.Type == pkcs11.MechMLKEMKeyPairGen
-		})
-	}
-	if !isYK || !ykpiv.FeatureEd25519.SupportedBy(ver) {
-		mechs = slices.DeleteFunc(mechs, func(m pkcs11.MechanismInfo) bool {
-			return m.Type == pkcs11.MechEdDSA ||
-				m.Type == pkcs11.MechECEdwardsKeyPairGen ||
-				m.Type == pkcs11.MechECMontgomeryKeyPairGn
-		})
-	}
-	// Mark hardware key operations.
+	mechs = slices.DeleteFunc(mechs, func(m pkcs11.MechanismInfo) bool {
+		switch m.Type {
+		case pkcs11.MechMLDSA,
+			pkcs11.MechMLDSAKeyPairGen,
+			pkcs11.MechMLKEM,
+			pkcs11.MechMLKEMKeyPairGen,
+			pkcs11.MechEdDSA,
+			pkcs11.MechECEdwardsKeyPairGen,
+			pkcs11.MechECMontgomeryKeyPairGn:
+			return true
+		}
+		return false
+	})
 	for i := range mechs {
 		switch mechs[i].Type {
 		case pkcs11.MechSHA1, pkcs11.MechSHA256, pkcs11.MechSHA384, pkcs11.MechSHA512:

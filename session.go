@@ -9,18 +9,9 @@ import (
 	"strings"
 	"sync"
 
-	stdpiv "github.com/smartcard-go/piv"
+	"github.com/smartcard-go/piv"
 	"github.com/smartcard-go/pkcs11"
-	ykpiv "github.com/smartcard-go/yubikey/piv"
 )
-
-// DefaultManagementKey is the NIST / YubiKey factory default 3DES PIV
-// management key used only when generating keys without explicit management auth.
-var default3DESMgmKey = []byte{
-	0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-	0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-	0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-}
 
 // Session implements [pkcs11.Session], [pkcs11.Authenticator],
 // [pkcs11.PINManager], and [pkcs11.KeyGenerator].
@@ -37,7 +28,7 @@ type Session struct {
 	objects  []pkcs11.Object
 }
 
-// Close implements [pkcs11.Session], zeroing any cached PIN or management key.
+// Close implements [pkcs11.Session], zeroing any cached PIN or administration key.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -75,9 +66,9 @@ func (s *Session) managementKey() []byte {
 
 // Login implements [pkcs11.Authenticator].
 // For [pkcs11.UserNormal] and [pkcs11.UserContextSpecific], pin is verified
-// against the card's Application PIN (0x80).
-// For [pkcs11.UserSO], pin may supply the 16/24/32-byte raw PIV management key
-// or its hex string (32/48/64 hex characters).
+// against the card's primary PIV PIN (Global PIN or Application PIN).
+// For [pkcs11.UserSO], pin may supply the 16/24/32-byte raw PIV administration
+// key or its hex string (32/48/64 hex characters).
 func (s *Session) Login(user pkcs11.UserType, pin []byte) error {
 	s.mu.Lock()
 	if s.closed {
@@ -92,8 +83,8 @@ func (s *Session) Login(user pkcs11.UserType, pin []byte) error {
 		if len(pin) == 0 {
 			return pkcs11.ErrPINLenRange
 		}
-		if err := s.token.slot.withPIV(ctx, nil, func(base *stdpiv.Card, _ *ykpiv.Card) error {
-			return base.VerifyPIN(ctx, stdpiv.ApplicationPIN, pin)
+		if err := s.token.slot.withPIV(ctx, nil, func(card *piv.Card) error {
+			return card.VerifyPIN(ctx, primaryPIN(ctx, card), pin)
 		}); err != nil {
 			return err
 		}
@@ -102,7 +93,7 @@ func (s *Session) Login(user pkcs11.UserType, pin []byte) error {
 		s.userPIN = bytes.Clone(pin)
 		s.loggedIn = true
 		s.userType = user
-		s.objects = nil // force refresh to reveal private objects if desired
+		s.objects = nil
 		s.mu.Unlock()
 		return nil
 
@@ -111,13 +102,12 @@ func (s *Session) Login(user pkcs11.UserType, pin []byte) error {
 		if err != nil {
 			return pkcs11.ErrPINInvalid
 		}
-		alg, err := mgmAlgForLen(len(rawKey))
-		if err != nil {
+		if _, err := mgmAlgForLen(len(rawKey)); err != nil {
 			clear(rawKey)
 			return pkcs11.ErrPINLenRange
 		}
-		if err := s.token.slot.withPIV(ctx, nil, func(base *stdpiv.Card, _ *ykpiv.Card) error {
-			return base.AuthenticateAdministrator(ctx, alg, rawKey)
+		if err := s.token.slot.withPIV(ctx, nil, func(card *piv.Card) error {
+			return authenticateAdmin(ctx, card, rawKey)
 		}); err != nil {
 			clear(rawKey)
 			return err
@@ -159,7 +149,7 @@ func (s *Session) InitPIN([]byte) error {
 	return pkcs11.ErrFunctionNotSupported
 }
 
-// SetPIN implements [pkcs11.PINManager] by changing the PIV Application PIN.
+// SetPIN implements [pkcs11.PINManager] by changing the primary PIV PIN.
 func (s *Session) SetPIN(oldPIN, newPIN []byte) error {
 	if !s.rw {
 		return pkcs11.ErrSessionReadOnly
@@ -168,8 +158,8 @@ func (s *Session) SetPIN(oldPIN, newPIN []byte) error {
 		return pkcs11.ErrPINLenRange
 	}
 	ctx := context.Background()
-	if err := s.token.slot.withPIV(ctx, nil, func(base *stdpiv.Card, _ *ykpiv.Card) error {
-		return base.ChangePIN(ctx, stdpiv.ApplicationPIN, oldPIN, newPIN)
+	if err := s.token.slot.withPIV(ctx, nil, func(card *piv.Card) error {
+		return card.ChangePIN(ctx, primaryPIN(ctx, card), oldPIN, newPIN)
 	}); err != nil {
 		return err
 	}
@@ -207,7 +197,9 @@ func (s *Session) Objects() ([]pkcs11.Object, error) {
 }
 
 // GenerateKeyPair implements [pkcs11.KeyGenerator], generating an on-card
-// asymmetric key pair (RSA, ECDSA, Ed25519, X25519, ML-DSA, or ML-KEM).
+// asymmetric key pair (RSA-1024/2048/3072 or ECDSA P-256/P-384) into a
+// generatable PIV slot (9A, 9C, 9D, or 9E). Requires prior UserSO login or
+// [WithManagementKey].
 func (s *Session) GenerateKeyPair(mech pkcs11.Mechanism, pubTemplate, privTemplate []pkcs11.Attribute) (pkcs11.Object, pkcs11.Object, error) {
 	if !s.rw {
 		return pkcs11.Object{}, pkcs11.Object{}, pkcs11.ErrSessionReadOnly
@@ -218,13 +210,21 @@ func (s *Session) GenerateKeyPair(mech pkcs11.Mechanism, pubTemplate, privTempla
 	}
 	slot, ok := pivSlotFromTemplates(pubTemplate, privTemplate)
 	if !ok {
-		if alg == stdpiv.ECCP256 || alg == stdpiv.ECCP384 || alg == ykpiv.AlgX25519 ||
-			alg == ykpiv.AlgMLKEM512 || alg == ykpiv.AlgMLKEM768 || alg == ykpiv.AlgMLKEM1024 {
-			slot = stdpiv.SlotKeyManagement
+		if alg == piv.ECCP256 || alg == piv.ECCP384 {
+			slot = piv.SlotKeyManagement
 		} else {
-			slot = stdpiv.SlotAuthentication
+			slot = piv.SlotAuthentication
 		}
 	}
+	if !slot.Generation() {
+		return pkcs11.Object{}, pkcs11.Object{}, pkcs11.ErrAttributeValueInvalid
+	}
+
+	mgmKey := s.managementKey()
+	if len(mgmKey) == 0 {
+		return pkcs11.Object{}, pkcs11.Object{}, pkcs11.ErrUserNotLoggedIn
+	}
+	defer clear(mgmKey)
 
 	label := string(findAttrBytes(privTemplate, pubTemplate, pkcs11.AttrLabel))
 	if label == "" {
@@ -232,23 +232,12 @@ func (s *Session) GenerateKeyPair(mech pkcs11.Mechanism, pubTemplate, privTempla
 	}
 
 	ctx := context.Background()
-	mgmKey := s.managementKey()
-	defer clear(mgmKey)
-
 	var genPub any
-	err = s.token.slot.withPIV(ctx, nil, func(base *stdpiv.Card, yk *ykpiv.Card) error {
-		if err := authenticateAdmin(ctx, base, yk, mgmKey); err != nil {
+	err = s.token.slot.withPIV(ctx, nil, func(card *piv.Card) error {
+		if err := authenticateAdmin(ctx, card, mgmKey); err != nil {
 			return err
 		}
-		if yk != nil {
-			k, err := yk.GenerateKey(ctx, slot, alg, ykpiv.KeyOptions{})
-			if err != nil {
-				return err
-			}
-			genPub = k.Public()
-			return nil
-		}
-		k, err := base.GenerateKey(ctx, slot, alg)
+		k, err := card.GenerateKey(ctx, slot, alg)
 		if err != nil {
 			return err
 		}
@@ -259,9 +248,14 @@ func (s *Session) GenerateKeyPair(mech pkcs11.Mechanism, pubTemplate, privTempla
 		return pkcs11.Object{}, pkcs11.Object{}, err
 	}
 
-	pubObj, privObj := s.makeKeyObjects(slot, label, genPub, nil, false)
+	pubObj, privObj := s.makeKeyObjects(slot, label, genPub, nil, slot == piv.SlotSignature)
+	existing, _ := s.Objects()
+	existing = slices.DeleteFunc(existing, func(o pkcs11.Object) bool {
+		return o.UniqueKey == pubObj.UniqueKey || o.UniqueKey == privObj.UniqueKey
+	})
+	existing = append(existing, pubObj, privObj)
 	s.mu.Lock()
-	s.objects = append(s.objects, pubObj, privObj)
+	s.objects = existing
 	s.mu.Unlock()
 	return pubObj, privObj, nil
 }
@@ -278,55 +272,29 @@ func decodeManagementKey(pin []byte) ([]byte, error) {
 	return b, nil
 }
 
-func mgmAlgForLen(n int) (stdpiv.Algorithm, error) {
+func mgmAlgForLen(n int) (piv.Algorithm, error) {
 	switch n {
 	case 16:
-		return stdpiv.AES128, nil
+		return piv.AES128, nil
 	case 24:
-		// Try AES192 vs 3DES? PIV defaults to 3DES or AES depending on key.
-		// Default factory 3DES has 24 bytes; authenticateAdmin handles trial cleanly.
-		return stdpiv.TripleDES, nil
+		return piv.TripleDES, nil
 	case 32:
-		return stdpiv.AES256, nil
+		return piv.AES256, nil
 	default:
 		return 0, fmt.Errorf("invalid management key length %d", n)
 	}
 }
 
-func authenticateAdmin(ctx context.Context, base *stdpiv.Card, yk *ykpiv.Card, supplied []byte) error {
-	if len(supplied) > 0 {
-		if len(supplied) == 24 {
-			if err := base.AuthenticateAdministrator(ctx, stdpiv.TripleDES, supplied); err == nil {
-				return nil
-			}
-			return base.AuthenticateAdministrator(ctx, stdpiv.AES192, supplied)
+func authenticateAdmin(ctx context.Context, card *piv.Card, supplied []byte) error {
+	if len(supplied) == 24 {
+		if err := card.AuthenticateAdministrator(ctx, piv.TripleDES, supplied); err == nil {
+			return nil
 		}
-		alg, err := mgmAlgForLen(len(supplied))
-		if err != nil {
-			return err
-		}
-		return base.AuthenticateAdministrator(ctx, alg, supplied)
+		return card.AuthenticateAdministrator(ctx, piv.AES192, supplied)
 	}
-	// If YubiKey exposes ManagementKeyMetadata, try the matching factory default key.
-	if yk != nil {
-		if meta, err := yk.ManagementKeyMetadata(ctx); err == nil && meta.Default {
-			switch meta.Algorithm {
-			case stdpiv.AES128:
-				return base.AuthenticateAdministrator(ctx, stdpiv.AES128, default3DESMgmKey[:16])
-			case stdpiv.AES192:
-				return base.AuthenticateAdministrator(ctx, stdpiv.AES192, default3DESMgmKey[:24])
-			case stdpiv.AES256:
-				var aes256Default [32]byte
-				copy(aes256Default[:], default3DESMgmKey)
-				copy(aes256Default[24:], default3DESMgmKey[:8])
-				return base.AuthenticateAdministrator(ctx, stdpiv.AES256, aes256Default[:])
-			case stdpiv.TripleDES:
-				return base.AuthenticateAdministrator(ctx, stdpiv.TripleDES, default3DESMgmKey)
-			}
-		}
+	alg, err := mgmAlgForLen(len(supplied))
+	if err != nil {
+		return err
 	}
-	if err := base.AuthenticateAdministrator(ctx, stdpiv.AES128, default3DESMgmKey[:16]); err == nil {
-		return nil
-	}
-	return base.AuthenticateAdministrator(ctx, stdpiv.TripleDES, default3DESMgmKey)
+	return card.AuthenticateAdministrator(ctx, alg, supplied)
 }

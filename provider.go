@@ -1,7 +1,7 @@
-// Package pivpkcs11 implements a pure-Go [pkcs11.Provider] backed by PIV
-// smartcards (NIST SP 800-73-5 via github.com/smartcard-go/piv) and YubiKey
-// PIV extensions (github.com/smartcard-go/yubikey/piv), supporting RSA-1024/2048/4096,
-// ECDSA P-256/P-384, Ed25519, X25519, and YubiKey 6 ML-DSA & ML-KEM.
+// Package pivpkcs11 implements a pure-Go [pkcs11.Provider] backed by NIST
+// SP 800-73-5 PIV smartcards via [github.com/smartcard-go/piv], supporting
+// RSA-1024/2048/3072, ECDSA P-256/P-384, ECDH, X.509 certificates, PIN
+// management, and on-card key generation.
 package pivpkcs11
 
 import (
@@ -14,6 +14,7 @@ import (
 
 	"github.com/smartcard-go/iso7816"
 	"github.com/smartcard-go/pcsc"
+	"github.com/smartcard-go/piv"
 	"github.com/smartcard-go/pkcs11"
 )
 
@@ -28,6 +29,7 @@ type virtualEntry struct {
 type config struct {
 	readerFilter  string
 	managementKey []byte
+	channelOpts   []piv.ChannelOption
 	virtual       []virtualEntry
 }
 
@@ -37,16 +39,21 @@ func WithReaderFilter(filter string) Option {
 	return func(c *config) { c.readerFilter = strings.TrimSpace(filter) }
 }
 
-// WithManagementKey configures an optional PIV management key (used when
+// WithManagementKey configures an optional PIV administration key (used when
 // C_GenerateKeyPair is called without prior UserSO login).
 func WithManagementKey(key []byte) Option {
 	k := slices.Clone(key)
 	return func(c *config) { c.managementKey = k }
 }
 
+// WithChannelOptions appends standard PIV channel options (such as
+// [piv.WithExtendedLength]) when selecting the PIV application.
+func WithChannelOptions(opts ...piv.ChannelOption) Option {
+	return func(c *config) { c.channelOpts = append(c.channelOpts, opts...) }
+}
+
 // WithVirtualCard registers an in-memory ISO/IEC 7816-4 transmitter (such as
-// yktest.NewCard() or pivtest.NewCard()) directly with Provider without
-// requiring a host PC/SC daemon.
+// pivtest.NewCard()) directly with Provider without requiring a host PC/SC daemon.
 func WithVirtualCard(readerName string, tr iso7816.Transmitter) Option {
 	return func(c *config) {
 		if tr != nil {
@@ -86,7 +93,7 @@ func NewProvider(opts ...Option) *Provider {
 func (p *Provider) Info() pkcs11.LibraryInfo {
 	return pkcs11.LibraryInfo{
 		ManufacturerID:     "smartcard-go",
-		LibraryDescription: "Pure-Go PIV / YubiKey PKCS#11 v3.2",
+		LibraryDescription: "Pure-Go PIV PKCS#11 v3.2",
 		LibraryVersion:     pkcs11.Version{Major: 1, Minor: 0},
 	}
 }

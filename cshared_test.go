@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
 
     CK_TOKEN_INFO tInfo;
     CHECK(f->C_GetTokenInfo(slotID, &tInfo));
-    if (memcmp(tInfo.manufacturerID, "Yubico", 6) != 0) {
+    if (memcmp(tInfo.manufacturerID, "PIV", 3) != 0) {
         fprintf(stderr, "unexpected token manufacturerID: '%.32s'\n", tInfo.manufacturerID);
         return 1;
     }
@@ -101,61 +101,55 @@ int main(int argc, char **argv) {
     const char *pin = "123456";
     CHECK(f->C_Login(sess, CKU_USER, (CK_UTF8CHAR_PTR)pin, (CK_ULONG)strlen(pin)));
 
-    /* 1. Hardware ECDSA P-256 on PIV 9A */
-    CK_OBJECT_HANDLE ecPub = 0, ecPriv = 0;
-    if (find_one(f, sess, CKO_PUBLIC_KEY, "PIV 9A", &ecPub)) return 1;
-    if (find_one(f, sess, CKO_PRIVATE_KEY, "PIV 9A", &ecPriv)) return 1;
+    /* 1. X.509 Certificate + Hardware ECDSA P-256 on PIV 9A */
+    CK_OBJECT_HANDLE cert9A = 0, ec256Pub = 0, ec256Priv = 0;
+    if (find_one(f, sess, CKO_CERTIFICATE, "PIV 9A", &cert9A)) return 1;
+    if (find_one(f, sess, CKO_PUBLIC_KEY, "PIV 9A", &ec256Pub)) return 1;
+    if (find_one(f, sess, CKO_PRIVATE_KEY, "PIV 9A", &ec256Priv)) return 1;
 
-    const CK_BYTE msg[] = "piv-pkcs11 C dlopen hardware PQC test";
+    const CK_BYTE msg[] = "piv-pkcs11 C dlopen standard PIV test";
     CK_ULONG msgLen = (CK_ULONG)(sizeof(msg) - 1);
-    CK_MECHANISM ecMech = { CKM_ECDSA_SHA256, NULL_PTR, 0 };
-    CHECK(f->C_SignInit(sess, &ecMech, ecPriv));
-    CK_BYTE ecSig[64];
-    CK_ULONG ecSigLen = sizeof(ecSig);
-    CHECK(f->C_Sign(sess, (CK_BYTE_PTR)msg, msgLen, ecSig, &ecSigLen));
-    CHECK_EQ(ecSigLen, 64);
-    CHECK(f->C_VerifyInit(sess, &ecMech, ecPub));
-    CHECK(f->C_Verify(sess, (CK_BYTE_PTR)msg, msgLen, ecSig, ecSigLen));
+    CK_MECHANISM ec256Mech = { CKM_ECDSA_SHA256, NULL_PTR, 0 };
+    CHECK(f->C_SignInit(sess, &ec256Mech, ec256Priv));
+    CK_BYTE ec256Sig[64];
+    CK_ULONG ec256SigLen = sizeof(ec256Sig);
+    CHECK(f->C_Sign(sess, (CK_BYTE_PTR)msg, msgLen, ec256Sig, &ec256SigLen));
+    CHECK_EQ(ec256SigLen, 64);
+    CHECK(f->C_VerifyInit(sess, &ec256Mech, ec256Pub));
+    CHECK(f->C_Verify(sess, (CK_BYTE_PTR)msg, msgLen, ec256Sig, ec256SigLen));
 
-    /* 2. Hardware ML-DSA-65 on PIV 9C */
-    CK_OBJECT_HANDLE mlPriv = 0;
-    if (find_one(f, sess, CKO_PRIVATE_KEY, "PIV 9C", &mlPriv)) return 1;
-    CK_MECHANISM mlMech = { CKM_ML_DSA, NULL_PTR, 0 };
-    CHECK(f->C_SignInit(sess, &mlMech, mlPriv));
-    CK_ULONG mlSigLen = 0;
-    CHECK(f->C_Sign(sess, (CK_BYTE_PTR)msg, msgLen, NULL_PTR, &mlSigLen));
-    CHECK_EQ(mlSigLen, 3309);
-    CK_BYTE mlSig[3309];
-    CHECK(f->C_Sign(sess, (CK_BYTE_PTR)msg, msgLen, mlSig, &mlSigLen));
-    CHECK_EQ(mlSigLen, 3309);
+    /* 2. Hardware ECDSA P-384 on PIV 9C */
+    CK_OBJECT_HANDLE ec384Pub = 0, ec384Priv = 0;
+    if (find_one(f, sess, CKO_PUBLIC_KEY, "PIV 9C", &ec384Pub)) return 1;
+    if (find_one(f, sess, CKO_PRIVATE_KEY, "PIV 9C", &ec384Priv)) return 1;
+    CK_MECHANISM ec384Mech = { CKM_ECDSA_SHA384, NULL_PTR, 0 };
+    CHECK(f->C_SignInit(sess, &ec384Mech, ec384Priv));
+    CK_BYTE ec384Sig[96];
+    CK_ULONG ec384SigLen = sizeof(ec384Sig);
+    CHECK(f->C_Sign(sess, (CK_BYTE_PTR)msg, msgLen, ec384Sig, &ec384SigLen));
+    CHECK_EQ(ec384SigLen, 96);
+    CHECK(f->C_VerifyInit(sess, &ec384Mech, ec384Pub));
+    CHECK(f->C_Verify(sess, (CK_BYTE_PTR)msg, msgLen, ec384Sig, ec384SigLen));
 
-    /* 3. Hardware ML-KEM-768 Encapsulate + Decapsulate on PIV 9D */
-    CK_OBJECT_HANDLE kemPub = 0, kemPriv = 0;
-    if (find_one(f, sess, CKO_PUBLIC_KEY, "PIV 9D", &kemPub)) return 1;
-    if (find_one(f, sess, CKO_PRIVATE_KEY, "PIV 9D", &kemPriv)) return 1;
+    /* 3. Public Encrypt + Hardware RSA-2048 Decrypt on PIV 9D */
+    CK_OBJECT_HANDLE rsaPub = 0, rsaPriv = 0;
+    if (find_one(f, sess, CKO_PUBLIC_KEY, "PIV 9D", &rsaPub)) return 1;
+    if (find_one(f, sess, CKO_PRIVATE_KEY, "PIV 9D", &rsaPriv)) return 1;
 
-    CK_MECHANISM kemMech = { CKM_ML_KEM, NULL_PTR, 0 };
-    CK_BBOOL bTrue = CK_TRUE, bFalse = CK_FALSE;
-    CK_ATTRIBUTE secTmpl[2] = {
-        { CKA_EXTRACTABLE, &bTrue, sizeof(bTrue) },
-        { CKA_SENSITIVE, &bFalse, sizeof(bFalse) }
-    };
-    CK_BYTE kemCT[1088];
-    CK_ULONG kemCTLen = sizeof(kemCT);
-    CK_OBJECT_HANDLE hEncap = 0, hDecap = 0;
-    CHECK(f->C_EncapsulateKey(sess, &kemMech, kemPub, secTmpl, 2, kemCT, &kemCTLen, &hEncap));
-    CHECK_EQ(kemCTLen, 1088);
-    CHECK(f->C_DecapsulateKey(sess, &kemMech, kemPriv, secTmpl, 2, kemCT, kemCTLen, &hDecap));
+    CK_MECHANISM rsaMech = { CKM_RSA_PKCS, NULL_PTR, 0 };
+    CHECK(f->C_EncryptInit(sess, &rsaMech, rsaPub));
+    CK_BYTE rsaCT[256];
+    CK_ULONG rsaCTLen = sizeof(rsaCT);
+    CHECK(f->C_Encrypt(sess, (CK_BYTE_PTR)msg, msgLen, rsaCT, &rsaCTLen));
+    CHECK_EQ(rsaCTLen, 256);
 
-    CK_BYTE ss1[32], ss2[32];
-    CK_ATTRIBUTE a1 = { CKA_VALUE, ss1, sizeof(ss1) };
-    CK_ATTRIBUTE a2 = { CKA_VALUE, ss2, sizeof(ss2) };
-    CHECK(f->C_GetAttributeValue(sess, hEncap, &a1, 1));
-    CHECK(f->C_GetAttributeValue(sess, hDecap, &a2, 1));
-    CHECK_EQ(a1.ulValueLen, 32);
-    CHECK_EQ(a2.ulValueLen, 32);
-    if (memcmp(ss1, ss2, 32) != 0) {
-        fprintf(stderr, "ML-KEM-768 shared secret mismatch\n");
+    CHECK(f->C_DecryptInit(sess, &rsaMech, rsaPriv));
+    CK_BYTE rsaPT[256];
+    CK_ULONG rsaPTLen = sizeof(rsaPT);
+    CHECK(f->C_Decrypt(sess, rsaCT, rsaCTLen, rsaPT, &rsaPTLen));
+    CHECK_EQ(rsaPTLen, msgLen);
+    if (memcmp(rsaPT, msg, msgLen) != 0) {
+        fprintf(stderr, "RSA-2048 decrypted plaintext mismatch\n");
         return 1;
     }
 

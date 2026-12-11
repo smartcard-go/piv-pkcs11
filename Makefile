@@ -4,7 +4,7 @@ build:
 	go build -buildmode=c-shared -o piv_pkcs11.so ./cmd/piv-pkcs11
 
 test:
-	CGO_ENABLED=0 go test -v -race -count=1 .
+	CGO_ENABLED=0 go test -v -count=1 .
 	CGO_ENABLED=1 go test -v -race -count=1 ./...
 
 vet:
