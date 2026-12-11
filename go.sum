@@ -10,8 +10,8 @@ github.com/smartcard-go/pcsc v0.0.3-0.20261210092439-16830a802d00 h1:VOnza4ASpPN
 github.com/smartcard-go/pcsc v0.0.3-0.20261210092439-16830a802d00/go.mod h1:i0AG/JCec+//8JNkVomdWfhFrgJtgR4eA8pD/dgooo8=
 github.com/smartcard-go/piv v0.0.7-0.20261210151125-c6044ce14066 h1:vg2qtssvsZZHHfdYD/A0BpnoYQcsie3xaY6H42o7SGc=
 github.com/smartcard-go/piv v0.0.7-0.20261210151125-c6044ce14066/go.mod h1:/cuOZmyINMzimFMIzulwZUY5CS6USpOercQZv8dI6YQ=
-github.com/smartcard-go/pkcs11 v0.0.0-20261211105247-3308ca36c550 h1:QSrpsFxq6Uiv5p4qLEqtWzsonnjX0G9EyqBcrhH+3FY=
-github.com/smartcard-go/pkcs11 v0.0.0-20261211105247-3308ca36c550/go.mod h1:hdjhFfR/ESbO3ShHZhUlcle4ErmH5cGUYjgSwraDvYM=
+github.com/smartcard-go/pkcs11 v0.0.0-20261211151523-fe78b08935cf h1:zB3IcKJG8LZw8PeO7QagDfyIjjUKYy3T5rVXFTrrQvQ=
+github.com/smartcard-go/pkcs11 v0.0.0-20261211151523-fe78b08935cf/go.mod h1:hdjhFfR/ESbO3ShHZhUlcle4ErmH5cGUYjgSwraDvYM=
 golang.org/x/crypto v0.61.0 h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=
 golang.org/x/crypto v0.61.0/go.mod h1:TGXmdml0XUWQoOrnHpTCpkjJrNiVRC+uPNmK7V7E5Zs=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
