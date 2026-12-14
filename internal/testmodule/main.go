@@ -81,7 +81,33 @@ func init() {
 		if err != nil {
 			return struct{}{}, err
 		}
-		return struct{}{}, c.PutCertificate(ctx, piv.SlotKeyManagement, c9D)
+		if err := c.PutCertificate(ctx, piv.SlotKeyManagement, c9D); err != nil {
+			return struct{}{}, err
+		}
+
+		// Standard SP 800-73-5 PIV data objects (public + PIN-protected).
+		if err := c.Put(ctx, piv.CHUID{
+			FASCN:    make([]byte, 25),
+			CardUUID: [16]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00},
+			Expiry:   now.Add(365 * 24 * time.Hour),
+		}); err != nil {
+			return struct{}{}, err
+		}
+		if err := c.Put(ctx, piv.CapabilityContainer{
+			ContainerVersion: []byte{0x21},
+			GrammarVersion:   []byte{0x21},
+			DataModel:        piv.DataModelPIV,
+		}); err != nil {
+			return struct{}{}, err
+		}
+		if err := c.Put(ctx, piv.KeyHistory{OnCardCerts: 3}); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, c.Put(ctx, piv.PrintedInformation{
+			Name:                "Alice Standard",
+			EmployeeAffiliation: "Example Org",
+			Expiry:              now.Add(365 * 24 * time.Hour),
+		})
 	})
 	if err != nil {
 		panic(err)

@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
@@ -53,6 +54,26 @@ func (s *Session) discoverObjects(ctx context.Context) ([]pkcs11.Object, error) 
 			alwaysAuth := slot == piv.SlotSignature
 			pubObj, privObj := s.makeKeyObjects(slot, label, cert.PublicKey, cert, alwaysAuth)
 			objs = append(objs, pubObj, privObj)
+		}
+
+		for _, spec := range standardPIVDataObjects {
+			if spec.pin && len(pin) == 0 {
+				continue
+			}
+			raw, err := card.Object(ctx, spec.tag)
+			if err != nil {
+				if isDisconnectErr(err) {
+					return err
+				}
+				if errors.Is(err, piv.ErrNotFound) ||
+					errors.Is(err, piv.ErrEmpty) ||
+					errors.Is(err, piv.ErrSecurityNotSatisfied) ||
+					statusOf(err) != 0 {
+					continue
+				}
+				return err
+			}
+			objs = append(objs, newPIVDataObject(spec, raw))
 		}
 		return nil
 	})

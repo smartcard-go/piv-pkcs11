@@ -1,0 +1,6 @@
+# p11-kit module descriptor for smartcard-go/piv-pkcs11.
+# Install to /usr/share/p11-kit/modules/piv-pkcs11.module (system)
+# or ~/.config/pkcs11/modules/piv-pkcs11.module (per-user).
+module: piv_pkcs11.so
+critical: no
+enable-in:

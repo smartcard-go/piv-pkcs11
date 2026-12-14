@@ -4,6 +4,11 @@ package pivpkcs11_test
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -11,6 +16,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/smartcard-go/pkcs11"
+	"github.com/smartcard-go/pkcs11/client"
+	"github.com/smartcard-go/pkcs11/uri"
 )
 
 const cHarness = `
@@ -61,6 +70,22 @@ static int find_one(CK_FUNCTION_LIST_3_2_PTR f, CK_SESSION_HANDLE sess, CK_OBJEC
     return 0;
 }
 
+static int find_count(CK_FUNCTION_LIST_3_2_PTR f, CK_SESSION_HANDLE sess, CK_OBJECT_CLASS cls, const char *label, CK_ULONG *outCount) {
+    CK_ATTRIBUTE tmpl[2];
+    tmpl[0].type = CKA_CLASS;
+    tmpl[0].pValue = &cls;
+    tmpl[0].ulValueLen = sizeof(cls);
+    tmpl[1].type = CKA_LABEL;
+    tmpl[1].pValue = (void *)label;
+    tmpl[1].ulValueLen = (CK_ULONG)strlen(label);
+
+    CHECK(f->C_FindObjectsInit(sess, tmpl, 2));
+    CK_OBJECT_HANDLE handles[4];
+    CHECK(f->C_FindObjects(sess, handles, 4, outCount));
+    CHECK(f->C_FindObjectsFinal(sess));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <lib.so>\n", argv[0]);
@@ -98,8 +123,23 @@ int main(int argc, char **argv) {
 
     CK_SESSION_HANDLE sess = 0;
     CHECK(f->C_OpenSession(slotID, CKF_SERIAL_SESSION | CKF_RW_SESSION, NULL_PTR, NULL_PTR, &sess));
+
+    /* 0. Before C_Login: public PIV data objects visible; PIN-guarded Printed Information hidden. */
+    CK_OBJECT_HANDLE dataH = 0;
+    if (find_one(f, sess, CKO_DATA, "Card Holder Unique Identifier", &dataH)) return 1;
+    if (find_one(f, sess, CKO_DATA, "Card Capability Container", &dataH)) return 1;
+    if (find_one(f, sess, CKO_DATA, "Discovery Object", &dataH)) return 1;
+    if (find_one(f, sess, CKO_DATA, "Key History Object", &dataH)) return 1;
+    CK_ULONG prePrinted = 99;
+    if (find_count(f, sess, CKO_DATA, "Printed Information", &prePrinted)) return 1;
+    CHECK_EQ(prePrinted, 0);
+
     const char *pin = "123456";
     CHECK(f->C_Login(sess, CKU_USER, (CK_UTF8CHAR_PTR)pin, (CK_ULONG)strlen(pin)));
+
+    /* After C_Login: Printed Information becomes visible. */
+    CK_OBJECT_HANDLE printedH = 0;
+    if (find_one(f, sess, CKO_DATA, "Printed Information", &printedH)) return 1;
 
     /* 1. X.509 Certificate + Hardware ECDSA P-256 on PIV 9A */
     CK_OBJECT_HANDLE cert9A = 0, ec256Pub = 0, ec256Priv = 0;
@@ -161,6 +201,20 @@ int main(int argc, char **argv) {
 }
 `
 
+func buildTestModuleSO(t *testing.T, dir string) string {
+	t.Helper()
+	ext := ".so"
+	if runtime.GOOS == "darwin" {
+		ext = ".dylib"
+	}
+	soPath := filepath.Join(dir, "libpiv_pkcs11_test"+ext)
+	buildCmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", soPath, "./internal/testmodule")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build -buildmode=c-shared failed: %v\n%s", err, out)
+	}
+	return soPath
+}
+
 func TestCSharedPIVModuleDlopenE2E(t *testing.T) {
 	cc, err := exec.LookPath("gcc")
 	if err != nil {
@@ -183,16 +237,7 @@ func TestCSharedPIVModuleDlopenE2E(t *testing.T) {
 	includeDir := filepath.Join(modInfo.Dir, "cabi", "include")
 
 	tmp := t.TempDir()
-	ext := ".so"
-	if runtime.GOOS == "darwin" {
-		ext = ".dylib"
-	}
-	soPath := filepath.Join(tmp, "libpiv_pkcs11_test"+ext)
-
-	buildCmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", soPath, "./internal/testmodule")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build -buildmode=c-shared failed: %v\n%s", err, out)
-	}
+	soPath := buildTestModuleSO(t, tmp)
 
 	cSrc := filepath.Join(tmp, "harness.c")
 	if err := os.WriteFile(cSrc, []byte(cHarness), 0o600); err != nil {
@@ -215,4 +260,149 @@ func TestCSharedPIVModuleDlopenE2E(t *testing.T) {
 		t.Fatalf("unexpected harness output: %s", out)
 	}
 	t.Logf("%s", out)
+}
+
+func TestPKCS11ToolListObjectsE2E(t *testing.T) {
+	tool, err := exec.LookPath("pkcs11-tool")
+	if err != nil {
+		t.Skip("pkcs11-tool not installed")
+	}
+
+	tmp := t.TempDir()
+	soPath := buildTestModuleSO(t, tmp)
+
+	runTool := func(args ...string) string {
+		t.Helper()
+		fullArgs := append([]string{"--module", soPath}, args...)
+		out, err := exec.Command(tool, fullArgs...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("pkcs11-tool %v failed: %v\n%s", args, err, out)
+		}
+		if strings.Contains(string(out), "warning:") || strings.Contains(string(out), "CKR_ATTRIBUTE_TYPE_INVALID") {
+			t.Fatalf("pkcs11-tool %v emitted warning:\n%s", args, out)
+		}
+		return string(out)
+	}
+
+	pubOut := runTool("-O")
+	for _, want := range []string{
+		"Card Holder Unique Identifier",
+		"Card Capability Container",
+		"Discovery Object",
+		"Key History Object",
+		"PIV 9A",
+		"PIV 9C",
+		"PIV 9D",
+	} {
+		if !strings.Contains(pubOut, want) {
+			t.Fatalf("pkcs11-tool -O missing %q:\n%s", want, pubOut)
+		}
+	}
+	for _, forbidden := range []string{"Printed Information", "Private Key Object", "YubiKey"} {
+		if strings.Contains(pubOut, forbidden) {
+			t.Fatalf("pkcs11-tool -O unexpectedly exposed %q:\n%s", forbidden, pubOut)
+		}
+	}
+
+	authOut := runTool("-O", "--login", "--pin", "123456")
+	for _, want := range []string{
+		"Printed Information",
+		"Card Holder Unique Identifier",
+		"Card Capability Container",
+		"Discovery Object",
+		"Key History Object",
+		"Private Key Object",
+	} {
+		if !strings.Contains(authOut, want) {
+			t.Fatalf("pkcs11-tool -O --login missing %q:\n%s", want, authOut)
+		}
+	}
+
+	printedPath := filepath.Join(tmp, "printed.bin")
+	runTool("--login", "--pin", "123456", "--read-object", "--type", "data", "--label", "Printed Information", "--output-file", printedPath)
+	printedBytes, err := os.ReadFile(printedPath)
+	if err != nil || !bytes.Contains(printedBytes, []byte("Alice Standard")) {
+		t.Fatalf("read Printed Information = (%q, %v)", printedBytes, err)
+	}
+}
+
+func TestSSHKeygenListKeysE2E(t *testing.T) {
+	keygen, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Skip("ssh-keygen not installed")
+	}
+
+	tmp := t.TempDir()
+	soPath := buildTestModuleSO(t, tmp)
+
+	out, err := exec.Command(keygen, "-D", soPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ssh-keygen -D failed: %v\n%s", err, out)
+	}
+	s := string(out)
+	for _, want := range []string{"ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ssh-rsa"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("ssh-keygen -D missing %q:\n%s", want, s)
+		}
+	}
+}
+
+func TestPKCS11ClientAndURIE2E(t *testing.T) {
+	tmp := t.TempDir()
+	soPath := buildTestModuleSO(t, tmp)
+
+	u := &uri.URI{
+		Manufacturer: "PIV",
+		Object:       "PIV 9A",
+		ID:           []byte{0x9a},
+		HasID:        true,
+		Type:         "private",
+		PINValue:     "123456",
+		ModulePath:   soPath,
+	}
+	res, err := client.OpenURI(u.String(), "")
+	if err != nil {
+		t.Fatalf("client.OpenURI: %v", err)
+	}
+	defer func() { _ = res.Close() }()
+	if len(res.Handles) != 1 {
+		t.Fatalf("OpenURI handles = %v, want 1", res.Handles)
+	}
+
+	// Sign with PIV 9A ECDSA P-256 via crypto.Signer (CKM_ECDSA).
+	signer, err := res.Session.Signer(0, res.Handles[0])
+	if err != nil {
+		t.Fatalf("Signer(9A): %v", err)
+	}
+	msg := []byte("piv-pkcs11 client + uri E2E")
+	digest := sha256.Sum256(msg)
+	sig, err := signer.Sign(rand.Reader, digest[:], crypto.SHA256)
+	if err != nil {
+		t.Fatalf("Signer(9A).Sign: %v", err)
+	}
+	ecPub, ok := signer.Public().(*ecdsa.PublicKey)
+	if !ok || !ecdsa.VerifyASN1(ecPub, digest[:], sig) {
+		t.Fatalf("ECDSA P-256 VerifyASN1 failed (pub=%T)", signer.Public())
+	}
+
+	// Decrypt with PIV 9D RSA-2048 via crypto.Decrypter.
+	rsaPrivHs, err := res.Session.FindObjects(
+		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassPrivateKey)),
+		pkcs11.AttrBytes(pkcs11.AttrID, []byte{0x9d}),
+	)
+	if err != nil || len(rsaPrivHs) != 1 {
+		t.Fatalf("FindObjects(9D priv) = (%v, %v)", rsaPrivHs, err)
+	}
+	dec, err := res.Session.Decrypter(0, rsaPrivHs[0])
+	if err != nil {
+		t.Fatalf("Decrypter(9D): %v", err)
+	}
+	ct, err := rsa.EncryptPKCS1v15(rand.Reader, dec.Public().(*rsa.PublicKey), msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt, err := dec.Decrypt(rand.Reader, ct, nil)
+	if err != nil || !bytes.Equal(pt, msg) {
+		t.Fatalf("Decrypter(9D) = (%q, %v), want %q", pt, err, msg)
+	}
 }

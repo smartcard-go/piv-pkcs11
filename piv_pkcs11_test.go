@@ -11,6 +11,8 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
+	"errors"
 	"math/big"
 	"slices"
 	"testing"
@@ -369,4 +371,181 @@ func TestPIVGenerateKeyPairAndFilter(t *testing.T) {
 		t.Fatalf("Verify(9E): %v", err)
 	}
 	_ = sha256.Sum256(msg)
+}
+
+func TestPIVDataObjectsDiscoveryVisibilityAndWriteDelete(t *testing.T) {
+	ctx := t.Context()
+	card := pivtest.NewCard()
+	fingerprints := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}
+	if _, err := piv.Do(ctx, card, func(c *piv.Card) (struct{}, error) {
+		if err := c.AuthenticateAdministrator(ctx, piv.AES128, pivtest.DefaultAdministrationKey); err != nil {
+			return struct{}{}, err
+		}
+		if err := c.Put(ctx, piv.CapabilityContainer{
+			ContainerVersion: []byte{0x21},
+			GrammarVersion:   []byte{0x21},
+			DataModel:        piv.DataModelPIV,
+		}); err != nil {
+			return struct{}{}, err
+		}
+		if err := c.Put(ctx, piv.CHUID{
+			FASCN:    make([]byte, 25),
+			CardUUID: [16]byte{0xaa, 0xbb, 0xcc, 0xdd},
+			Expiry:   time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC),
+		}); err != nil {
+			return struct{}{}, err
+		}
+		if err := c.Put(ctx, piv.KeyHistory{OnCardCerts: 1}); err != nil {
+			return struct{}{}, err
+		}
+		if err := c.Put(ctx, piv.PrintedInformation{
+			Name:                "Alice Standard",
+			EmployeeAffiliation: "Example Org",
+			Expiry:              time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC),
+		}); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, c.PutObject(ctx, piv.ObjectFingerprints, fingerprints)
+	}); err != nil {
+		t.Fatalf("seed PIV data objects: %v", err)
+	}
+
+	mod := pkcs11.NewModule(pivpkcs11.NewProvider(pivpkcs11.WithVirtualCard("Standard PIV Data", card)))
+	if err := mod.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	defer func() { _ = mod.Finalize() }()
+
+	slots, err := mod.GetSlotList(true)
+	if err != nil || len(slots) != 1 {
+		t.Fatalf("GetSlotList = (%v, %v)", slots, err)
+	}
+	sess, err := mod.OpenSession(slots[0], pkcs11.SessionSerialSession|pkcs11.SessionRWSession)
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = mod.CloseSession(sess) }()
+
+	findAll := func(tmpl ...pkcs11.Attribute) []uint64 {
+		t.Helper()
+		if err := mod.FindObjectsInit(sess, tmpl); err != nil {
+			t.Fatalf("FindObjectsInit: %v", err)
+		}
+		defer func() { _ = mod.FindObjectsFinal(sess) }()
+		hs, err := mod.FindObjects(sess, 64)
+		if err != nil {
+			t.Fatalf("FindObjects: %v", err)
+		}
+		return hs
+	}
+
+	mustOID := func(oid ...int) []byte {
+		t.Helper()
+		b, err := asn1.Marshal(asn1.ObjectIdentifier(oid))
+		if err != nil {
+			t.Fatalf("asn1.Marshal: %v", err)
+		}
+		return b
+	}
+
+	assertData := func(label string, oid []byte, wantPrivate bool) []byte {
+		t.Helper()
+		hs := findAll(
+			pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)),
+			pkcs11.AttrString(pkcs11.AttrLabel, label),
+		)
+		if len(hs) != 1 {
+			t.Fatalf("FindObjects(%q) = %d, want 1", label, len(hs))
+		}
+		attrs, err := mod.GetAttributeValue(sess, hs[0], []pkcs11.AttributeType{
+			pkcs11.AttrApplication,
+			pkcs11.AttrObjectID,
+			pkcs11.AttrPrivate,
+			pkcs11.AttrValue,
+		})
+		if err != nil {
+			t.Fatalf("GetAttributeValue(%q): %v", label, err)
+		}
+		if got := string(attrs[0].Value); got != "PIV" {
+			t.Fatalf("%q AttrApplication = %q, want PIV", label, got)
+		}
+		if !bytes.Equal(attrs[1].Value, oid) {
+			t.Fatalf("%q AttrObjectID = %x, want %x", label, attrs[1].Value, oid)
+		}
+		if len(attrs[2].Value) != 1 || (attrs[2].Value[0] != 0) != wantPrivate {
+			t.Fatalf("%q AttrPrivate = %v, want %v", label, attrs[2].Value, wantPrivate)
+		}
+		if len(attrs[3].Value) == 0 {
+			t.Fatalf("%q AttrValue is empty", label)
+		}
+		return attrs[3].Value
+	}
+
+	// Pre-login: public containers visible, PIN-guarded containers hidden.
+	assertData("Card Capability Container", mustOID(2, 16, 840, 1, 101, 3, 7, 1, 219, 0), false)
+	assertData("Card Holder Unique Identifier", mustOID(2, 16, 840, 1, 101, 3, 7, 2, 48, 0), false)
+	assertData("Discovery Object", mustOID(2, 16, 840, 1, 101, 3, 7, 2, 96, 80), false)
+	khOID := mustOID(2, 16, 840, 1, 101, 3, 7, 2, 96, 96)
+	assertData("Key History Object", khOID, false)
+
+	if got := findAll(pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)), pkcs11.AttrString(pkcs11.AttrLabel, "Printed Information")); len(got) != 0 {
+		t.Fatalf("Printed Information visible before Login: %v", got)
+	}
+	if got := findAll(pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)), pkcs11.AttrString(pkcs11.AttrLabel, "Cardholder Fingerprints")); len(got) != 0 {
+		t.Fatalf("Cardholder Fingerprints visible before Login: %v", got)
+	}
+
+	// After UserNormal Login: PIN-protected objects appear.
+	if err := mod.Login(sess, pkcs11.UserNormal, []byte("123456")); err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	piVal := assertData("Printed Information", mustOID(2, 16, 840, 1, 101, 3, 7, 2, 48, 1), true)
+	if !bytes.Contains(piVal, []byte("Alice Standard")) {
+		t.Fatalf("Printed Information missing name: %x", piVal)
+	}
+	fpVal := assertData("Cardholder Fingerprints", mustOID(2, 16, 840, 1, 101, 3, 7, 2, 96, 16), true)
+	if !bytes.Equal(fpVal, fingerprints) {
+		t.Fatalf("Fingerprints mismatch: %x != %x", fpVal, fingerprints)
+	}
+
+	// After Logout: PIN-protected objects hidden again.
+	if err := mod.Logout(sess); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	if got := findAll(pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)), pkcs11.AttrString(pkcs11.AttrLabel, "Printed Information")); len(got) != 0 {
+		t.Fatalf("Printed Information visible after Logout: %v", got)
+	}
+
+	// UserSO CreateObject / DestroyObject on Key History Object.
+	if err := mod.Login(sess, pkcs11.UserSO, pivtest.DefaultAdministrationKey); err != nil {
+		t.Fatalf("Login(UserSO): %v", err)
+	}
+	newKH, err := (piv.KeyHistory{OnCardCerts: 4}).MarshalBinary()
+	if err != nil {
+		t.Fatalf("KeyHistory.MarshalBinary: %v", err)
+	}
+	hKH, err := mod.CreateObject(sess, []pkcs11.Attribute{
+		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)),
+		pkcs11.AttrBool(pkcs11.AttrToken, true),
+		pkcs11.AttrBytes(pkcs11.AttrObjectID, khOID),
+		pkcs11.AttrBytes(pkcs11.AttrValue, newKH),
+	})
+	if err != nil {
+		t.Fatalf("CreateObject(KeyHistory): %v", err)
+	}
+	gotKH, err := piv.Do(ctx, card, func(c *piv.Card) ([]byte, error) {
+		return c.Object(ctx, piv.ObjectKeyHistory)
+	})
+	if err != nil || !bytes.Equal(gotKH, newKH) {
+		t.Fatalf("card.Object(KeyHistory) = (%x, %v), want %x", gotKH, err, newKH)
+	}
+
+	if err := mod.DestroyObject(sess, hKH); err != nil {
+		t.Fatalf("DestroyObject(KeyHistory): %v", err)
+	}
+	if _, err := piv.Do(ctx, card, func(c *piv.Card) ([]byte, error) {
+		return c.Object(ctx, piv.ObjectKeyHistory)
+	}); !errors.Is(err, piv.ErrNotFound) {
+		t.Fatalf("card.Object(KeyHistory) after DestroyObject = %v, want ErrNotFound", err)
+	}
 }
